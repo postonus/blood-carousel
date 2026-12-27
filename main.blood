@@ -1,0 +1,26 @@
+namespace carousel
+
+pub fn main() fails { std.sys.IoError, std.Malformed, BadFont } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: carousel post.txt slides.pdf [name] [handle]")
+            return
+        }
+        let req = Request {
+            text: std.sys.Fs.read_text(args[0])?
+            width: 1080
+            height: 1350
+            background: "#fbf7f0"
+            foreground: "#17181c"
+            muted: "#585650"
+            accent: "#b93a12"
+            name: if args.len() > 2 { args[2].clone() } else { "" }
+            handle: if args.len() > 3 { args[3].clone() } else { "" }
+        }
+        let regular = std.sys.Fs.read("fonts/Inter-Regular.ttf")?
+        let bold = std.sys.Fs.read("fonts/InterDisplay-Bold.ttf")?
+        let faces = Faces { regular: Font.open(regular)?, bold: Font.open(bold)? }
+        std.sys.Fs.write(args[1], deck_pdf(req, faces).into_vec())?
+    }
+}

@@ -1,0 +1,144 @@
+namespace carousel
+
+@derive(Copy)
+pub struct BadFont { at: u64 }
+
+pub struct Font {
+    pub data: Vec<u8>
+    pub units: i64
+    pub ascent: i64
+    pub descent: i64
+    pub glyphs: u64
+    pub glyf: u64
+    pub loca: u64
+    pub loca_long: bool
+    pub hmtx: u64
+    pub hmetrics: u64
+    pub cmap: u64
+    pub kern: u64
+    pub kern_pairs: u64
+}
+
+pub fn be16(d: [u8], at: u64) -> u64 { d[at].to_u64() * 256 + d[at + 1].to_u64() }
+
+pub fn be32(d: [u8], at: u64) -> u64 { be16(d, at) * 65536 + be16(d, at + 2) }
+
+pub fn be16_signed(d: [u8], at: u64) -> i64 {
+    let v = be16(d, at).to_i64()
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+pub fn find_table(d: [u8], tag: str) -> Option<u64> {
+    if d.len() < 12 { return .None }
+    let want = std.bytes.of_str(tag)
+    let count = be16(d, 4)
+    for i in 0..count {
+        let rec = 12 + i * 16
+        if rec + 16 > d.len() { return .None }
+        if d[rec] == want[0] && d[rec + 1] == want[1] && d[rec + 2] == want[2] && d[rec + 3] == want[3] {
+            let start = be32(d, rec + 8)
+            if start + be32(d, rec + 12) > d.len() { return .None }
+            return .Some(start)
+        }
+    }
+    .None
+}
+
+pub fn table_len(d: [u8], tag: str) -> u64 {
+    let want = std.bytes.of_str(tag)
+    for i in 0..be16(d, 4) {
+        let rec = 12 + i * 16
+        if d[rec] == want[0] && d[rec + 1] == want[1] && d[rec + 2] == want[2] && d[rec + 3] == want[3] { return be32(d, rec + 12) }
+    }
+    0
+}
+
+priv fn need(d: [u8], tag: str) -> u64 fails { BadFont } {
+    match find_table(d, tag) {
+        .Some(at) => at
+        .None => fail BadFont { at: 0 }
+    }
+}
+
+pub fn Font.open(d: [u8]) -> Font fails { BadFont } {
+    let head = need(d, "head")?
+    let hhea = need(d, "hhea")?
+    let maxp = need(d, "maxp")?
+    let cmap = need(d, "cmap")?
+    let subtable = unicode_subtable(d, cmap)?
+    let kern = find_table(d, "kern")
+    Font {
+        data: d.to_vec(),
+        units: be16(d, head + 18).to_i64(),
+        ascent: be16_signed(d, hhea + 4),
+        descent: 0 - be16_signed(d, hhea + 6),
+        glyphs: be16(d, maxp + 4),
+        glyf: need(d, "glyf")?,
+        loca: need(d, "loca")?,
+        loca_long: be16(d, head + 50) == 1,
+        hmtx: need(d, "hmtx")?,
+        hmetrics: be16(d, hhea + 34),
+        cmap: subtable,
+        kern: match kern { .Some(at) => at + 18, .None => 0 },
+        kern_pairs: match kern { .Some(at) => be16(d, at + 10), .None => 0 },
+    }
+}
+
+priv fn unicode_subtable(d: [u8], cmap: u64) -> u64 fails { BadFont } {
+    for i in 0..be16(d, cmap + 2) {
+        let sub = cmap + be32(d, cmap + 4 + i * 8 + 4)
+        if be16(d, sub) == 4 { return sub }
+    }
+    fail BadFont { at: cmap }
+}
+
+pub fn Font.glyph(f: Font, code: u32) -> u64 {
+    let c = code.to_u64()
+    if c > 0xFFFE { return 0 }
+    let twice = be16(f.data, f.cmap + 6)
+    let ends = f.cmap + 14
+    let lo: u64 = 0
+    let hi: u64 = twice / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if be16(f.data, ends + mid * 2) < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo * 2 >= twice { return 0 }
+    let starts = ends + twice + 2
+    let deltas = starts + twice
+    let offsets = deltas + twice
+    let start = be16(f.data, starts + lo * 2)
+    if c < start { return 0 }
+    let delta = be16(f.data, deltas + lo * 2)
+    let range = be16(f.data, offsets + lo * 2)
+    if range == 0 { return (c + delta) % 65536 }
+    let g = be16(f.data, offsets + lo * 2 + range + (c - start) * 2)
+    if g == 0 { 0 } else { (g + delta) % 65536 }
+}
+
+pub fn Font.advance(f: Font, gid: u64) -> i64 {
+    let i = if gid < f.hmetrics { gid } else { f.hmetrics - 1 }
+    be16(f.data, f.hmtx + i * 4).to_i64()
+}
+
+pub fn Font.kerning(f: Font, left: u64, right: u64) -> i64 {
+    let key = left * 65536 + right
+    let lo: u64 = 0
+    let hi: u64 = f.kern_pairs
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = f.kern + mid * 6
+        let k = be32(f.data, at)
+        if k == key { return be16_signed(f.data, at + 4) }
+        if k < key { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}
+
+pub fn Font.outline(f: Font, gid: u64) -> (u64, u64) {
+    if f.loca_long {
+        (f.glyf + be32(f.data, f.loca + gid * 4), f.glyf + be32(f.data, f.loca + gid * 4 + 4))
+    } else {
+        (f.glyf + be16(f.data, f.loca + gid * 2) * 2, f.glyf + be16(f.data, f.loca + gid * 2 + 2) * 2)
+    }
+}

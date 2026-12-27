@@ -1,0 +1,8 @@
+Package {
+    name: "carousel"
+    version: "0.1.0"
+    src: "."
+    entry: "carousel.root"
+    caps: [.Fs, .Env, .Stdio]
+    ffi: Ffi { symbols: ["carousel_*"] }
+}

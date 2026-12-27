@@ -1,0 +1,104 @@
+namespace carousel
+
+priv fn part(tag: str, words: Vec<u64>) -> Part {
+    let data = std.bytes.Bytes.new()
+    for word in words { data.push_u16_be(word.to_u16()) }
+    Part { tag: tag.clone(), data }
+}
+
+priv fn face(wide: u64) -> Font fails { BadFont } {
+    let head: Vec<u64> = Vec.filled(27, 0)
+    head[9] = 1000
+    let hhea: Vec<u64> = Vec.filled(18, 0)
+    hhea[2] = 900
+    hhea[3] = 65336
+    hhea[17] = 96
+    let hmtx: Vec<u64> = []
+    for gid in 0..96 {
+        hmtx.push(wide + gid % 7 * 60)
+        hmtx.push(0)
+    }
+    let cmap: Vec<u64> = [0, 1, 3, 1, 0, 12, 4, 32, 0, 4, 0, 0, 0, 126, 65535, 0, 32, 65535, 65505, 1, 0, 0]
+    let file = assemble([
+        part("head", head), part("hhea", hhea), part("maxp", [0, 1, 96]), part("cmap", cmap),
+        part("hmtx", hmtx), part("glyf", []), part("loca", Vec.filled(97, 0)),
+    ])
+    Font.open(file.view_of())?
+}
+
+priv fn faces() -> Faces fails { BadFont } { Faces { regular: face(400)?, bold: face(480)? } }
+
+priv fn request(text: str, height: i64) -> Request {
+    Request {
+        text: text.clone(), width: 1080, height,
+        background: "#ffffff", foreground: "#111111", muted: "#777777", accent: "#cc4422",
+        name: "Ada Lovelace", handle: "@ada",
+    }
+}
+
+priv fn random_text(mut random: std.Tape) -> str {
+    let pieces = ["a", "client ", "**bold** ", "\n", "\n\n", "\n---\n", "- ", "# ", "To ", "AVATAR", "🚀", "&", "“", "**", " ", "\t", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW", "it's ", ": ", "漢"]
+    let text = ""
+    for _ in 0..random.pick(40) { text.push(pieces[random.pick(pieces.len())]) }
+    let long = random.pick(6) * 60
+    for i in 0..long { text.push(if i % 9 == 8 { "line\n" } else { "words " }) }
+    text
+}
+
+priv fn ink_text(marks: Vec<Mark>, mut into: Vec<u32>, faces: Faces, title: bool) {
+    for mark in marks {
+        if mark.code != 32 && faces.glyph(title || mark.strong, mark.code) != 0 { into.push(mark.code) }
+    }
+}
+
+test "every word of the text reaches a slide, in order" (seed: u64, mut random: std.Tape) {
+    let faces = faces()?
+    let text = random_text(mut random)
+    let height: i64 = if random.pick(2) == 0 { 1080 } else { 1350 }
+    let want: Vec<u32> = []
+    for draft in drafts_of(text) {
+        for block in draft.blocks { ink_text(block.marks, mut want, faces, block.kind == Kind.Title) }
+    }
+    let got: Vec<u32> = []
+    for slide in layout(request(text, height), faces).slides {
+        for run in slide.runs {
+            if run.y > (height - 120) * 1000 { continue }
+            for glyph in run.glyphs { if glyph.code != 32 { got.push(glyph.code) } }
+        }
+    }
+    assert got == want
+}
+
+test "nothing is drawn outside the margins" (seed: u64, mut random: std.Tape) {
+    let faces = faces()?
+    let text = random_text(mut random)
+    let height: i64 = if random.pick(2) == 0 { 1080 } else { 1350 }
+    for slide in layout(request(text, height), faces).slides {
+        for run in slide.runs {
+            let units = if run.bold { faces.bold.units } else { faces.regular.units }
+            assert run.y > 0 && run.y < height * 1000
+            for glyph in run.glyphs {
+                assert glyph.x >= 96000
+                assert glyph.x + faces.advance(run.bold, glyph.gid) * run.size * 1000 / units <= (1080 - 96) * 1000 + 100
+            }
+        }
+    }
+}
+
+test "the body stays above the footer" (seed: u64, mut random: std.Tape) {
+    let faces = faces()?
+    let text = random_text(mut random)
+    for slide in layout(request(text, 1080), faces).slides {
+        for run in slide.runs { assert run.y <= (1080 - 200) * 1000 || run.y == (1080 - 92) * 1000 }
+    }
+}
+
+test "a pasted post becomes a cover, a list and a closing question" {
+    let faces = faces()?
+    let deck = layout(request("Big idea\nsmall print\n\nThree tools:\n- one\n- two 🚀\n\n---\nWhat do you use?", 1350), faces)
+    assert deck.slides.len() == 2
+    assert deck.missing == [0x1F680]
+    let one = layout(request("Only a cover", 1350), faces)
+    assert one.slides.len() == 1
+    assert layout(request("  \n---\n🚀", 1350), faces).slides.len() == 0
+}

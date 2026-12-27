@@ -1,0 +1,89 @@
+namespace carousel
+
+pub const REFUSED: u32 = 0xFFFF_FFFF
+
+priv fn push_deck(mut out: std.bytes.Bytes, req: Request, deck: Deck) {
+    out.push_str("{\"width\":${req.width},\"height\":${req.height},\"slides\":[")
+    for i in 0..deck.slides.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"bars\":[")
+        for b in 0..deck.slides[i].bars.len() {
+            let bar = deck.slides[i].bars[b]
+            if b > 0 { out.push_byte(',') }
+            out.push_str("[${bar.x},${bar.y},${bar.width},${bar.height}]")
+        }
+        out.push_str("],\"runs\":[")
+        for r in 0..deck.slides[i].runs.len() {
+            if r > 0 { out.push_byte(',') }
+            push_run_json(mut out, deck.slides[i].runs[r])
+        }
+        out.push_str("]}")
+    }
+    out.push_str("],\"missing\":")
+    let missing = ""
+    for code in deck.missing { missing.push_char(std.text.Char(code)) }
+    std.json.push_str(mut out, missing)
+    out.push_byte('}')
+}
+
+priv fn push_run_json(mut out: std.bytes.Bytes, run: Run) {
+    let ink = match run.ink { .Foreground => "foreground", .Muted => "muted", .Accent => "accent" }
+    out.push_str("{\"y\":${run.y},\"size\":${run.size},\"bold\":${run.bold},\"ink\":\"$ink\",\"text\":")
+    let text = ""
+    for glyph in run.glyphs { text.push_char(std.text.Char(glyph.code)) }
+    std.json.push_str(mut out, text)
+    out.push_str(",\"xs\":[")
+    for i in 0..run.glyphs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_i64(run.glyphs[i].x)
+    }
+    out.push_str("]}")
+}
+
+pub fn deck_json(req: Request, faces: Faces) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_deck(mut out, req, layout(req, faces))
+    out
+}
+
+pub fn deck_pdf(req: Request, faces: Faces) -> std.bytes.Bytes { write_pdf(req, faces, layout(req, faces)) }
+
+priv fn deliver(made: std.bytes.Bytes, mut out: [u8]) -> u32 {
+    if made.len() <= out.len() {
+        for i in 0..made.len() { out[i] = made.byte(i) }
+    }
+    made.len().to_u32()
+}
+
+priv fn open_faces(regular: [u8], bold: [u8]) -> Faces fails { BadFont } {
+    Faces { regular: Font.open(regular)?, bold: Font.open(bold)? }
+}
+
+priv fn run_layout(request: [u8], regular: [u8], bold: [u8], mut out: [u8]) -> u32 fails { BadFont, std.json.Bad } {
+    let req: Request = std.json.decode_bytes(request)?
+    deliver(deck_json(req, open_faces(regular, bold)?), mut out)
+}
+
+priv fn run_pdf(request: [u8], regular: [u8], bold: [u8], mut out: [u8]) -> u32 fails { BadFont, std.json.Bad } {
+    let req: Request = std.json.decode_bytes(request)?
+    deliver(deck_pdf(req, open_faces(regular, bold)?), mut out)
+}
+
+@export("carousel_layout")
+pub fn export_layout(request: [u8], regular: [u8], bold: [u8], mut out: [u8]) -> u32 {
+    run_layout(request, regular, bold, mut out) catch {
+        BadFont { .. } => REFUSED,
+        std.json.Bad { .. } => REFUSED,
+    }
+}
+
+@export("carousel_pdf")
+pub fn export_pdf(request: [u8], regular: [u8], bold: [u8], mut out: [u8]) -> u32 {
+    run_pdf(request, regular, bold, mut out) catch {
+        BadFont { .. } => REFUSED,
+        std.json.Bad { .. } => REFUSED,
+    }
+}
+
+@export("carousel_root")
+pub fn root() -> u32 { 1 }

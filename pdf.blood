@@ -1,0 +1,321 @@
+namespace carousel
+
+priv fn push_milli(mut out: std.bytes.Bytes, value: i64) {
+    let v = if value < 0 { 0 - value } else { value }
+    if value < 0 { out.push_byte('-') }
+    out.push_i64(v / 1000)
+    let rest = v % 1000
+    if rest == 0 { return }
+    out.push_byte('.')
+    out.push_byte((48 + rest / 100).to_u8())
+    if rest % 100 == 0 { return }
+    out.push_byte((48 + rest / 10 % 10).to_u8())
+    if rest % 10 != 0 { out.push_byte((48 + rest % 10).to_u8()) }
+}
+
+priv fn hex_digit(b: u8) -> i64 {
+    let v = b.to_i64()
+    if v >= 48 && v <= 57 { v - 48 } else if v >= 97 && v <= 102 { v - 87 } else if v >= 65 && v <= 70 { v - 55 } else { 0 }
+}
+
+priv fn push_color(mut out: std.bytes.Bytes, color: str) {
+    let raw = std.bytes.of_str(color)
+    for i in 0..3 {
+        let v = if raw.len() == 7 { hex_digit(raw[1 + i * 2]) * 16 + hex_digit(raw[2 + i * 2]) } else { 0 }
+        push_milli(mut out, v * 1000 / 255)
+        out.push_byte(' ')
+    }
+    out.push_str("rg\n")
+}
+
+priv fn color_of(req: Request, ink: Ink) -> str {
+    match ink {
+        .Foreground => req.foreground.clone()
+        .Muted => req.muted.clone()
+        .Accent => req.accent.clone()
+    }
+}
+
+priv fn push_gid(mut out: std.bytes.Bytes, gid: u64) { out.push_hex(gid, 4, .Upper) }
+
+priv fn push_run(mut out: std.bytes.Bytes, req: Request, faces: Faces, run: Run) {
+    let face_units = if run.bold { faces.bold.units } else { faces.regular.units }
+    push_color(mut out, color_of(req, run.ink))
+    out.push_str(if run.bold { "BT /B " } else { "BT /R " })
+    out.push_i64(run.size)
+    out.push_str(" Tf 1 0 0 1 ")
+    push_milli(mut out, run.glyphs[0].x)
+    out.push_byte(' ')
+    push_milli(mut out, req.height * 1000 - run.y)
+    out.push_str(" Tm [<")
+    let pen = run.glyphs[0].x
+    for glyph in run.glyphs {
+        let shift = (pen - glyph.x) * 1000 / (run.size * 1000)
+        if shift != 0 {
+            out.push_byte('>')
+            out.push_i64(shift)
+            out.push_byte('<')
+            pen -= shift * run.size
+        }
+        push_gid(mut out, glyph.gid)
+        pen += faces.advance(run.bold, glyph.gid) * run.size * 1000 / face_units
+    }
+    out.push_str(">] TJ ET\n")
+}
+
+priv fn page_content(req: Request, faces: Faces, slide: Slide) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_color(mut out, req.background)
+    out.push_str("0 0 ")
+    out.push_i64(req.width)
+    out.push_byte(' ')
+    out.push_i64(req.height)
+    out.push_str(" re f\n")
+    push_color(mut out, req.accent)
+    for bar in slide.bars {
+        push_milli(mut out, bar.x)
+        out.push_byte(' ')
+        push_milli(mut out, req.height * 1000 - bar.y - bar.height)
+        out.push_byte(' ')
+        push_milli(mut out, bar.width)
+        out.push_byte(' ')
+        push_milli(mut out, bar.height)
+        out.push_str(" re f\n")
+    }
+    for run in slide.runs { push_run(mut out, req, faces, run) }
+    out
+}
+
+@derive(Copy)
+priv struct Used { gid: u64, code: u32 }
+
+priv fn used_glyphs(deck: Deck, bold: bool, glyphs: u64) -> Vec<Used> {
+    let codes: Vec<u32> = Vec.filled(glyphs, 0)
+    for slide in deck.slides {
+        for run in slide.runs {
+            if run.bold == bold {
+                for glyph in run.glyphs { codes[glyph.gid] = glyph.code }
+            }
+        }
+    }
+    let out: Vec<Used> = []
+    for gid in 0..glyphs {
+        if codes[gid] != 0 { out.push(Used { gid, code: codes[gid] }) }
+    }
+    out
+}
+
+priv fn pad4(mut out: std.bytes.Bytes) {
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+priv fn table_sum(d: [u8]) -> u64 {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i + 4 <= d.len() {
+        sum = (sum + be32(d, i)) % 0x1_0000_0000
+        i += 4
+    }
+    sum
+}
+
+priv struct Part { tag: str, data: std.bytes.Bytes }
+
+priv fn copy_table(face: Font, tag: str) -> Part {
+    let data = std.bytes.Bytes.new()
+    if find_table(face.data, tag) is .Some(at) {
+        data.push_bytes(face.data[at..at + table_len(face.data, tag)])
+    }
+    Part { tag: tag.clone(), data }
+}
+
+priv fn subset(face: Font, used: Vec<Used>) -> std.bytes.Bytes {
+    let keep: Vec<bool> = Vec.filled(face.glyphs, false)
+    keep[0] = true
+    for u in used { keep[u.gid] = true }
+    for gid in 0..face.glyphs {
+        if keep[gid] { mark_components(face, gid, mut keep, 0) }
+    }
+    let glyf = std.bytes.Bytes.new()
+    let loca = std.bytes.Bytes.new()
+    for gid in 0..face.glyphs {
+        loca.push_u32_be(glyf.len().to_u32())
+        if keep[gid] {
+            let (from, to) = face.outline(gid)
+            glyf.push_bytes(face.data[from..to])
+            pad4(mut glyf)
+        }
+    }
+    loca.push_u32_be(glyf.len().to_u32())
+    let head = copy_table(face, "head")
+    head.data.put_u16_be(50, 1)
+    let parts: Vec<Part> = [
+        Part { tag: "glyf", data: glyf },
+        head,
+        copy_table(face, "hhea"),
+        copy_table(face, "hmtx"),
+        Part { tag: "loca", data: loca },
+        copy_table(face, "maxp"),
+    ]
+    assemble(parts)
+}
+
+priv fn mark_components(face: Font, gid: u64, mut keep: Vec<bool>, depth: u64) {
+    let (from, to) = face.outline(gid)
+    if to < from + 10 || depth > 5 || be16_signed(face.data, from) >= 0 { return }
+    let at = from + 10
+    let more = true
+    while more {
+        let flags = be16(face.data, at)
+        let part = be16(face.data, at + 2)
+        keep[part] = true
+        mark_components(face, part, mut keep, depth + 1)
+        at += 4
+        at += if flags % 2 == 1 { 4 } else { 2 }
+        if flags / 8 % 2 == 1 {
+            at += 2
+        } else if flags / 64 % 2 == 1 {
+            at += 4
+        } else if flags / 128 % 2 == 1 {
+            at += 8
+        }
+        more = flags / 32 % 2 == 1
+    }
+}
+
+priv fn assemble(parts: Vec<Part>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let count = parts.len()
+    out.push_u32_be(0x0001_0000)
+    out.push_u16_be(count.to_u16())
+    out.push_u16_be(64)
+    out.push_u16_be(2)
+    out.push_u16_be((count * 16 - 64).to_u16())
+    let at = 12 + count * 16
+    for part in parts {
+        out.push_str(part.tag)
+        let padded = part.data.clone()
+        pad4(mut padded)
+        out.push_u32_be(table_sum(padded.view_of()).to_u32())
+        out.push_u32_be(at.to_u32())
+        out.push_u32_be(part.data.len().to_u32())
+        at += padded.len()
+    }
+    for part in parts {
+        out.push_bytes(part.data.view_of())
+        pad4(mut out)
+    }
+    out
+}
+
+struct Writer { out: std.bytes.Bytes, offsets: Vec<u64> }
+
+priv fn open_object(mut w: Writer, id: u64) {
+    w.offsets.reserve(1)
+    while w.offsets.len() <= id { w.offsets.push(0) }
+    w.offsets[id] = w.out.len()
+    w.out.push_u64(id)
+    w.out.push_str(" 0 obj\n")
+}
+
+priv fn plain(mut w: Writer, id: u64, body: str) {
+    open_object(mut w, id)
+    w.out.push_str(body)
+    w.out.push_str("\nendobj\n")
+}
+
+priv fn stream(mut w: Writer, id: u64, extra: str, data: [u8]) {
+    let packed: Vec<u8> = []
+    let _ = std.compress.deflate.deflate_zlib_level_into(data, 6, mut packed)
+    open_object(mut w, id)
+    w.out.push_str("<< /Filter /FlateDecode /Length ${packed.len()}$extra >>\nstream\n")
+    w.out.push_bytes(packed)
+    w.out.push_str("\nendstream\nendobj\n")
+}
+
+priv fn write_face(mut w: Writer, base: u64, face: Font, name: str, used: Vec<Used>) {
+    let widths = std.bytes.Bytes.new()
+    for u in used {
+        widths.push_u64(u.gid)
+        widths.push_str(" [")
+        push_milli(mut widths, face.advance(u.gid) * 1000 * 1000 / face.units)
+        widths.push_str("] ")
+    }
+    let ascent = face.ascent * 1000 / face.units
+    let descent = face.descent * 1000 / face.units
+    let w_array = widths.to_str() ?? ""
+    let cid_info = "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>"
+    plain(mut w, base, "<< /Type /Font /Subtype /Type0 /BaseFont /$name /Encoding /Identity-H /DescendantFonts [${base + 1} 0 R] /ToUnicode ${base + 4} 0 R >>")
+    plain(mut w, base + 1, "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /$name $cid_info /CIDToGIDMap /Identity /FontDescriptor ${base + 2} 0 R /DW 0 /W [$w_array] >>")
+    plain(mut w, base + 2, "<< /Type /FontDescriptor /FontName /$name /Flags 4 /FontBBox [-1000 -$descent 2500 $ascent] /ItalicAngle 0 /Ascent $ascent /Descent -$descent /CapHeight 728 /StemV 80 /FontFile2 ${base + 3} 0 R >>")
+    let file = subset(face, used)
+    stream(mut w, base + 3, " /Length1 ${file.len()}", file.view_of())
+    stream(mut w, base + 4, "", to_unicode(used).view_of())
+}
+
+priv fn to_unicode(used: Vec<Used>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Postonus def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+    let i: u64 = 0
+    while i < used.len() {
+        let end = std.num.min(i + 100, used.len())
+        out.push_u64(end - i)
+        out.push_str(" beginbfchar\n")
+        for k in i..end {
+            out.push_byte('<')
+            push_gid(mut out, used[k].gid)
+            out.push_str("> <")
+            push_gid(mut out, used[k].code.to_u64())
+            out.push_str(">\n")
+        }
+        out.push_str("endbfchar\n")
+        i = end
+    }
+    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    out
+}
+
+priv fn title_hex(deck: Deck) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<FEFF")
+    if deck.slides.len() > 0 {
+        for run in deck.slides[0].runs {
+            if run.size < 54 { continue }
+            if out.len() > 5 { out.push_str("0020") }
+            for glyph in run.glyphs { push_gid(mut out, glyph.code.to_u64()) }
+        }
+    }
+    out.push_byte('>')
+    out
+}
+
+pub fn write_pdf(req: Request, faces: Faces, deck: Deck) -> std.bytes.Bytes {
+    let w = Writer { out: std.bytes.Bytes.new(), offsets: [0] }
+    w.out.push_str("%PDF-1.7\n")
+    w.out.push_bytes([37, 226, 227, 207, 211, 10])
+    plain(mut w, 1, "<< /Type /Catalog /Pages 2 0 R /ViewerPreferences << /DisplayDocTitle true >> >>")
+    write_face(mut w, 4, faces.regular, "PSTNUS+Inter-Regular", used_glyphs(deck, false, faces.regular.glyphs))
+    write_face(mut w, 9, faces.bold, "PSTNUS+InterDisplay-Bold", used_glyphs(deck, true, faces.bold.glyphs))
+    let kids = std.bytes.Bytes.new()
+    for i in 0..deck.slides.len() {
+        let id = 14 + i * 2
+        kids.push_u64(id)
+        kids.push_str(" 0 R ")
+        plain(mut w, id, "<< /Type /Page /Parent 2 0 R /Contents ${id + 1} 0 R >>")
+        stream(mut w, id + 1, "", page_content(req, faces, deck.slides[i]).view_of())
+    }
+    let kid_list = kids.to_str() ?? ""
+    let title = title_hex(deck).to_str() ?? "()"
+    plain(mut w, 2, "<< /Type /Pages /Count ${deck.slides.len()} /Kids [$kid_list] /MediaBox [0 0 ${req.width} ${req.height}] /Resources << /Font << /R 4 0 R /B 9 0 R >> >> >>")
+    plain(mut w, 3, "<< /Title $title /Producer (Postonus) >>")
+    let xref = w.out.len()
+    w.out.push_str("xref\n0 ${w.offsets.len()}\n0000000000 65535 f \n")
+    for i in 1..w.offsets.len() {
+        let digits = "${w.offsets[i]}"
+        for _ in digits.len()..10 { w.out.push_byte('0') }
+        w.out.push_str(digits)
+        w.out.push_str(" 00000 n \n")
+    }
+    w.out.push_str("trailer\n<< /Size ${w.offsets.len()} /Root 1 0 R /Info 3 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    w.out
+}

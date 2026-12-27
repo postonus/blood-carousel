@@ -1,0 +1,380 @@
+namespace carousel
+
+@derive(std.Json)
+pub struct Request {
+    pub text: str
+    pub width: i64
+    pub height: i64
+    pub background: str
+    pub foreground: str
+    pub muted: str
+    pub accent: str
+    pub name: str
+    pub handle: str
+}
+
+@derive(Copy, Eq)
+pub enum Ink { Foreground, Muted, Accent }
+
+@derive(Copy)
+pub struct Placed {
+    pub gid: u64
+    pub code: u32
+    pub x: i64
+}
+
+pub struct Run {
+    pub y: i64
+    pub size: i64
+    pub bold: bool
+    pub ink: Ink
+    pub glyphs: Vec<Placed>
+}
+
+@derive(Copy)
+pub struct Bar {
+    pub x: i64
+    pub y: i64
+    pub width: i64
+    pub height: i64
+}
+
+pub struct Slide {
+    pub bars: Vec<Bar>
+    pub runs: Vec<Run>
+}
+
+pub struct Deck {
+    pub slides: Vec<Slide>
+    pub missing: Vec<u32>
+}
+
+pub struct Faces {
+    pub regular: Font
+    pub bold: Font
+}
+
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+
+@derive(Copy)
+priv struct Line { from: u64, to: u64, units: i64 }
+
+priv struct Wrapped { spans: Vec<Span>, lines: Vec<Line> }
+
+@derive(Copy)
+priv struct Scale { title: i64, body: i64 }
+
+const MARGIN: i64 = 96
+const TOP: i64 = 120
+const FOOT: i64 = 200
+const FOOT_BASELINE: i64 = 92
+const TITLE_LEADING: i64 = 1120
+const BODY_LEADING: i64 = 1420
+
+priv fn is_bold(kind: Kind, mark: Mark) -> bool { kind == Kind.Title || mark.strong }
+
+priv fn ink_of(mark: Mark) -> Ink { if mark.strong { .Accent } else { .Foreground } }
+
+priv fn drop_missing(mut drafts: Vec<Draft>, faces: Faces) -> Vec<u32> {
+    let missing: Vec<u32> = []
+    for draft in mut drafts {
+        for block in mut draft.blocks {
+            let kept: Vec<Mark> = Vec.with_capacity(block.marks.len())
+            for mark in block.marks {
+                let gid = faces.glyph(is_bold(block.kind, mark), mark.code)
+                if gid != 0 {
+                    kept.push(mark)
+                } else if !missing.contains(mark.code) {
+                    missing.push(mark.code)
+                }
+            }
+            block.marks = kept
+        }
+        let blocks = std.mem.take(mut draft.blocks)
+        for block in move blocks {
+            if !words_of(block.marks).is_empty() { draft.blocks.push(block) }
+        }
+    }
+    missing
+}
+
+pub fn Faces.glyph(f: Faces, bold: bool, code: u32) -> u64 {
+    if bold { f.bold.glyph(code) } else { f.regular.glyph(code) }
+}
+
+pub fn Faces.advance(f: Faces, bold: bool, gid: u64) -> i64 {
+    if bold { f.bold.advance(gid) } else { f.regular.advance(gid) }
+}
+
+pub fn Faces.kerning(f: Faces, bold: bool, left: u64, right: u64) -> i64 {
+    if bold { f.bold.kerning(left, right) } else { f.regular.kerning(left, right) }
+}
+
+priv fn words_of(marks: Vec<Mark>) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let from: u64 = 0
+    for i in 0..=marks.len() {
+        if i == marks.len() || marks[i].code == 32 {
+            if i > from { out.push(Span { from, to: i }) }
+            from = i + 1
+        }
+    }
+    out
+}
+
+priv fn step(faces: Faces, block: Block, at: u64, fresh: bool) -> i64 {
+    let bold = is_bold(block.kind, block.marks[at])
+    let gid = faces.glyph(bold, block.marks[at].code)
+    let advance = faces.advance(bold, gid)
+    if fresh || is_bold(block.kind, block.marks[at - 1]) != bold { return advance }
+    advance + faces.kerning(bold, faces.glyph(bold, block.marks[at - 1].code), gid)
+}
+
+priv fn measure(faces: Faces, block: Block, from: u64, to: u64) -> i64 {
+    let units: i64 = 0
+    for i in from..to { units += step(faces, block, i, i == from) }
+    units
+}
+
+priv fn space_of(faces: Faces, block: Block) -> i64 {
+    let bold = block.kind == Kind.Title
+    faces.advance(bold, faces.glyph(bold, 32))
+}
+
+priv fn wrap(faces: Faces, block: Block, limit: i64) -> Wrapped {
+    let spans: Vec<Span> = []
+    let lines: Vec<Line> = []
+    let space = space_of(faces, block)
+    let first: u64 = 0
+    let used: i64 = 0
+    for word in words_of(block.marks) {
+        let units = measure(faces, block, word.from, word.to)
+        if spans.len() > first && used + space + units <= limit {
+            spans.push(word)
+            used += space + units
+            continue
+        }
+        if spans.len() > first {
+            lines.push(Line { from: first, to: spans.len(), units: used })
+            first = spans.len()
+        }
+        let from = word.from
+        used = 0
+        for i in word.from..word.to {
+            let advance = step(faces, block, i, i == from)
+            if i > from && used + advance > limit {
+                spans.push(Span { from, to: i })
+                lines.push(Line { from: first, to: spans.len(), units: used })
+                first = spans.len()
+                from = i
+                used = step(faces, block, i, true)
+            } else {
+                used += advance
+            }
+        }
+        spans.push(Span { from, to: word.to })
+    }
+    if spans.len() > first { lines.push(Line { from: first, to: spans.len(), units: used }) }
+    Wrapped { spans, lines }
+}
+
+priv fn balance(faces: Faces, block: Block, limit: i64) -> Wrapped {
+    let best = wrap(faces, block, limit)
+    let count = best.lines.len()
+    if count < 2 { return best }
+    let lo = limit / 2
+    let hi = limit
+    for _ in 0..7 {
+        let mid = (lo + hi) / 2
+        let tried = wrap(faces, block, mid)
+        if tried.lines.len() == count {
+            hi = mid
+            best = tried
+        } else {
+            lo = mid
+        }
+    }
+    best
+}
+
+priv fn size_of(block: Block, scale: Scale) -> i64 { if block.kind == Kind.Title { scale.title } else { scale.body } }
+
+priv fn leading_of(block: Block, scale: Scale) -> i64 {
+    if block.kind == Kind.Title { scale.title * TITLE_LEADING } else { scale.body * BODY_LEADING }
+}
+
+priv fn indent_of(block: Block, scale: Scale) -> i64 { if block.kind == Kind.Bullet { scale.body * 1000 } else { 0 } }
+
+priv fn gap_of(block: Block, index: u64, scale: Scale) -> i64 {
+    if index == 0 { 0 } else if block.apart || block.kind == Kind.Title || index == 1 { scale.body * 800 } else { scale.body * 300 }
+}
+
+priv fn limit_of(faces: Faces, req: Request, block: Block, scale: Scale) -> i64 {
+    let room = (req.width - MARGIN * 2) * 1000 - indent_of(block, scale)
+    room * faces.bold.units / (size_of(block, scale) * 1000)
+}
+
+priv fn wrap_all(faces: Faces, req: Request, draft: Draft, scale: Scale) -> Vec<Wrapped> {
+    let out: Vec<Wrapped> = Vec.with_capacity(draft.blocks.len())
+    for block in draft.blocks { out.push(wrap(faces, block, limit_of(faces, req, block, scale))) }
+    out
+}
+
+priv fn height_of(draft: Draft, wrapped: Vec<Wrapped>, scale: Scale) -> i64 {
+    let total: i64 = 0
+    for i in 0..draft.blocks.len() {
+        total += gap_of(draft.blocks[i], i, scale) + wrapped[i].lines.len().to_i64() * leading_of(draft.blocks[i], scale)
+    }
+    total
+}
+
+priv fn scales_for(draft: Draft, cover: bool) -> Vec<Scale> {
+    let out: Vec<Scale> = []
+    if draft.blocks.len() == 1 && draft.blocks[0].kind == Kind.Title && !cover {
+        for i in 0..9 { out.push(Scale { title: 102 - i.to_i64() * 6, body: 44 }) }
+    } else if cover {
+        for i in 0..13 { out.push(Scale { title: 132 - i.to_i64() * 6, body: 44 }) }
+    } else {
+        for i in 0..11 { out.push(Scale { title: (56 - i.to_i64() * 2) * 3 / 2, body: 56 - i.to_i64() * 2 }) }
+    }
+    out
+}
+
+priv fn room_of(req: Request) -> i64 { (req.height - TOP - FOOT) * 1000 }
+
+priv struct Page { slide: Slide, y: i64 }
+
+priv fn blank_page(y: i64) -> Page { Page { slide: Slide { bars: [], runs: [] }, y } }
+
+priv fn place_line(mut page: Page, faces: Faces, block: Block, wrapped: Wrapped, index: u64, scale: Scale) {
+    let size = size_of(block, scale)
+    let leading = leading_of(block, scale)
+    let face = faces.bold
+    let baseline = page.y + leading / 2 + (face.ascent - face.descent) * size * 500 / face.units
+    let left = MARGIN * 1000 + indent_of(block, scale)
+    if block.kind == Kind.Bullet && index == 0 {
+        let dot = size * 220
+        page.slide.bars.push(Bar { x: MARGIN * 1000, y: baseline - size * 360 - dot / 2, width: dot, height: dot })
+    }
+    let line = wrapped.lines[index]
+    let space = space_of(faces, block)
+    let units: i64 = 0
+    let run = Run { y: baseline, size, bold: false, ink: .Foreground, glyphs: [] }
+    for s in line.from..line.to {
+        let span = wrapped.spans[s]
+        if s > line.from {
+            run.glyphs.push(Placed { gid: faces.glyph(run.bold, 32), code: 32, x: left + units * size * 1000 / face.units })
+            units += space
+        }
+        for i in span.from..span.to {
+            let mark = block.marks[i]
+            let bold = is_bold(block.kind, mark)
+            let ink = ink_of(mark)
+            let advance = step(faces, block, i, i == span.from)
+            let gid = faces.glyph(bold, mark.code)
+            let own = faces.advance(bold, gid)
+            if run.bold != bold || run.ink != ink {
+                let next = Run { y: baseline, size, bold, ink, glyphs: [] }
+                let done = std.mem.replace(mut run, next)
+                if !done.glyphs.is_empty() { page.slide.runs.push(done) }
+            }
+            run.glyphs.push(Placed { gid, code: mark.code, x: left + (units + advance - own) * size * 1000 / face.units })
+            units += advance
+        }
+    }
+    page.slide.runs.push(run)
+    page.y += leading
+}
+
+priv fn place_draft(mut slides: Vec<Slide>, faces: Faces, req: Request, draft: Draft, cover: bool) {
+    let room = room_of(req)
+    let chosen = Scale { title: 54, body: 36 }
+    let wrapped: Vec<Wrapped> = []
+    let height: i64 = 0
+    for scale in scales_for(draft, cover) {
+        chosen = scale
+        wrapped = wrap_all(faces, req, draft, scale)
+        height = height_of(draft, wrapped, scale)
+        if height <= room { break }
+    }
+    if cover && height > room {
+        place_draft(mut slides, faces, req, draft, false)
+        return
+    }
+    if height <= room {
+        for i in 0..draft.blocks.len() {
+            if draft.blocks[i].kind == Kind.Title {
+                wrapped[i] = balance(faces, draft.blocks[i], limit_of(faces, req, draft.blocks[i], chosen))
+            }
+        }
+    }
+    let slack = if height < room { (room - height) * 45 / 100 } else { 0 }
+    let page = blank_page(TOP * 1000 + slack)
+    if cover {
+        page.slide.bars.push(Bar { x: MARGIN * 1000, y: page.y - 52000, width: 88000, height: 12000 })
+    }
+    for i in 0..draft.blocks.len() {
+        let block = draft.blocks[i]
+        page.y += gap_of(block, i, chosen)
+        for l in 0..wrapped[i].lines.len() {
+            if page.y + leading_of(block, chosen) > TOP * 1000 + room {
+                let full = std.mem.replace(mut page, blank_page(TOP * 1000))
+                slides.push(full.slide)
+            }
+            place_line(mut page, faces, block, wrapped[i], l, chosen)
+        }
+    }
+    slides.push(page.slide)
+}
+
+priv fn label(faces: Faces, text: str, bold: bool, ink: Ink, size: i64, x: i64, y: i64, room: i64) -> (Run, i64) {
+    let glyphs: Vec<Placed> = []
+    let units: i64 = 0
+    let face = if bold { faces.bold } else { faces.regular }
+    let before: u64 = 0
+    for mark in marks_of(text) {
+        let gid = face.glyph(mark.code)
+        if gid == 0 { continue }
+        let kern = if glyphs.is_empty() { 0 } else { face.kerning(before, gid) }
+        let next = units + kern + face.advance(gid)
+        if next * size * 1000 / face.units > room { break }
+        glyphs.push(Placed { gid, code: mark.code, x: x + (units + kern) * size * 1000 / face.units })
+        units = next
+        before = gid
+    }
+    (Run { y, size, bold, ink, glyphs }, units * size * 1000 / face.units)
+}
+
+priv fn add_footer(mut slide: Slide, faces: Faces, req: Request, index: u64, count: u64) {
+    let y = (req.height - FOOT_BASELINE) * 1000
+    let left = MARGIN * 1000
+    let room = (req.width - MARGIN * 2 - 180) * 1000
+    let (name, name_width) = label(faces, req.name.trim(), true, .Foreground, 32, left, y, room)
+    let gap: i64 = if name_width > 0 { 18000 } else { 0 }
+    let (handle, _) = label(faces, req.handle.trim(), false, .Muted, 28, left + name_width + gap, y, room - name_width - gap)
+    let last = index + 1 == count
+    let mark = if index == 0 && !last { "→" } else { "${index + 1} / ${count}" }
+    let bold = index == 0 && !last
+    let ink = if bold { Ink.Accent } else { Ink.Muted }
+    let size: i64 = if bold { 52 } else { 28 }
+    let (_, width) = label(faces, mark, bold, ink, size, 0, y, 180000)
+    let (corner, _) = label(faces, mark, bold, ink, size, (req.width - MARGIN) * 1000 - width, y, 180000)
+    let footer: Vec<Run> = [name, handle, corner]
+    for run in move footer {
+        if !run.glyphs.is_empty() { slide.runs.push(run) }
+    }
+}
+
+pub fn layout(req: Request, faces: Faces) -> Deck {
+    let drafts = drafts_of(req.text)
+    let missing = drop_missing(mut drafts, faces)
+    let slides: Vec<Slide> = []
+    for draft in drafts {
+        if draft.blocks.is_empty() { continue }
+        place_draft(mut slides, faces, req, draft, slides.is_empty())
+    }
+    let count = slides.len()
+    for i in 0..count { add_footer(mut slides[i], faces, req, i, count) }
+    Deck { slides, missing }
+}

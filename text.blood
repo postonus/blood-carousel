@@ -1,0 +1,151 @@
+namespace carousel
+
+@derive(Copy, Eq)
+pub enum Kind { Title, Body, Bullet }
+
+@derive(Copy)
+pub struct Mark {
+    pub code: u32
+    pub strong: bool
+}
+
+pub struct Block {
+    pub kind: Kind
+    pub apart: bool
+    pub marks: Vec<Mark>
+}
+
+pub struct Draft { pub blocks: Vec<Block> }
+
+const GROUP_CHARS: u64 = 240
+const GROUP_BLOCKS: u64 = 5
+const HEADING_CHARS: u64 = 48
+const STATEMENT_CHARS: u64 = 140
+
+priv fn is_rule(line: str) -> bool {
+    line.len() >= 3 && line.replace("-", "").is_empty()
+}
+
+priv fn is_silent(c: u32) -> bool {
+    c < 32 || c == 127 || c == 0xAD || c == 0x200B || c == 0x200C || c == 0x200D || c == 0x2060 || c == 0xFEFF || (c >= 0xFE00 && c <= 0xFE0F)
+}
+
+pub fn marks_of(line: str) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    let codes: Vec<u32> = []
+    for c: u32 in line.chars() { codes.push(c) }
+    let strong = false
+    let i: u64 = 0
+    while i < codes.len() {
+        if is_pair(codes, i) && (strong || closes_later(codes, i + 2)) {
+            strong = !strong
+            i += 2
+            continue
+        }
+        let c = codes[i]
+        i += 1
+        if c == 9 {
+            out.push(Mark { code: 32, strong })
+        } else if !is_silent(c) {
+            out.push(Mark { code: curly(c, out), strong })
+        }
+    }
+    out
+}
+
+priv fn curly(c: u32, before: Vec<Mark>) -> u32 {
+    if c != 34 && c != 39 { return c }
+    let opens = before.is_empty() || opens_after(before[before.len() - 1].code)
+    if c == 34 { if opens { 0x201C } else { 0x201D } } else if opens { 0x2018 } else { 0x2019 }
+}
+
+priv fn opens_after(c: u32) -> bool {
+    c == 32 || c == 40 || c == 91 || c == 0x2013 || c == 0x2014 || c == 0x201C || c == 0x2018
+}
+
+priv fn is_pair(codes: Vec<u32>, i: u64) -> bool {
+    i + 1 < codes.len() && codes[i] == 42 && codes[i + 1] == 42
+}
+
+priv fn closes_later(codes: Vec<u32>, from: u64) -> bool {
+    for i in (from + 1)..codes.len() {
+        if is_pair(codes, i) { return true }
+    }
+    false
+}
+
+priv fn block_of(line: str, apart: bool) -> Block {
+    for lead in ["- ", "* ", "• "] {
+        if line.starts_with(lead) {
+            return Block { kind: .Bullet, apart, marks: marks_of(line[lead.len()..line.len()].trim()) }
+        }
+    }
+    if line.starts_with("# ") {
+        return Block { kind: .Title, apart, marks: marks_of(line[2..line.len()].trim()) }
+    }
+    Block { kind: .Body, apart, marks: marks_of(line) }
+}
+
+pub fn drafts_of(text: str) -> Vec<Draft> {
+    let lines: Vec<str> = []
+    let manual = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if is_rule(line) { manual = true }
+        lines.push(line)
+    }
+    let drafts: Vec<Draft> = []
+    let current: Vec<Block> = []
+    let chars: u64 = 0
+    let blank = false
+    for line in lines {
+        if line.is_empty() {
+            blank = true
+            continue
+        }
+        if is_rule(line) {
+            flush(mut drafts, mut current)
+            chars = 0
+            blank = false
+            continue
+        }
+        let block = block_of(line, blank)
+        if block.marks.is_empty() { continue }
+        let size = block.marks.len()
+        if !manual && !current.is_empty() && breaks_before(current, block, chars, size, blank, drafts.is_empty()) {
+            flush(mut drafts, mut current)
+            chars = 0
+        }
+        chars += size
+        blank = false
+        current.push(block)
+    }
+    flush(mut drafts, mut current)
+    promote_titles(mut drafts)
+    drafts
+}
+
+priv fn breaks_before(current: Vec<Block>, block: Block, chars: u64, size: u64, blank: bool, cover: bool) -> bool {
+    if block.kind == Kind.Title { return true }
+    if !blank { return false }
+    if cover { return true }
+    let last = current[current.len() - 1]
+    if last.marks[last.marks.len() - 1].code == 58 && chars + size <= GROUP_CHARS * 3 / 2 { return false }
+    chars + size > GROUP_CHARS || current.len() >= GROUP_BLOCKS
+}
+
+priv fn flush(mut drafts: Vec<Draft>, mut current: Vec<Block>) {
+    if current.is_empty() { return }
+    drafts.push(Draft { blocks: std.mem.take(mut current) })
+}
+
+priv fn promote_titles(mut drafts: Vec<Draft>) {
+    for i in 0..drafts.len() {
+        let count = drafts[i].blocks.len()
+        let first_kind = drafts[i].blocks[0].kind
+        let most = if count > 1 { HEADING_CHARS } else { STATEMENT_CHARS }
+        let short = drafts[i].blocks[0].marks.len() <= most
+        drafts[i].blocks[0].apart = false
+        if first_kind == Kind.Body && (i == 0 || short) { drafts[i].blocks[0].kind = .Title }
+    }
+}
